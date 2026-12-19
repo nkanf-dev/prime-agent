@@ -1,0 +1,49 @@
+{
+  "name": "pi-antigravity-acp",
+  "version": "0.6.0",
+  "description": "Pi Coding Agent extension provider driving Google Antigravity CLI (agy acp) over ACP v1 with native workspace mode by default, CLI quota default, Hydrogen/Neon 5-level reasoning efforts, loopback MCP tool bridging, optional bridge prompt cloaking, multi-account pool, and route-health anti-degrade retry.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "antigravity",
+    "acp",
+    "gemini",
+    "claude",
+    "llm-provider"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lili-luo/pi-extension-bundle.git",
+    "directory": "pi-antigravity-acp"
+  },
+  "homepage": "https://github.com/lili-luo/pi-extension-bundle/tree/main/pi-antigravity-acp#readme",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "pi": {
+    "extensions": [
+      "./lib/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/build.mjs --check",
+    "test": "node --import ./scripts/esm-node-path.mjs --test --test-concurrency=1 tests/*.test.mjs"
+  }
+}

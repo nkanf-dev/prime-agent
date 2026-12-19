@@ -1,0 +1,32 @@
+{
+  "provider": "antigravity",
+  "displayName": "Antigravity",
+  "modelDisplayNames": {},
+  "command": "C:/Users/yourname/AppData/Local/agy/bin/agy.exe",
+  "home": "",
+  "accounts": [
+    {
+      "id": "default",
+      "system": true,
+      "displayName": "",
+      "home": "",
+      "enabled": true,
+      "env": {},
+      "contextWindow": 0,
+      "visibleModels": [],
+      "priority": 1,
+      "weight": 1
+    }
+  ],
+  "configVersion": 2,
+  "visibleModels": [],
+  "contextWindow": 512000,
+  "defaultEffort": "high",
+  "autoPatch": false,
+  "patchScript": "",
+  "engineMode": "bridge",
+  "promptCloak": true,
+  "quotaSource": "cli",
+  "quotaSwitchThreshold": 0,
+  "warmup": true
+}

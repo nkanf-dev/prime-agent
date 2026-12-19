@@ -1,0 +1,988 @@
+/**
+ * Direct Cloud Code PA account inspector (`loadCodeAssist`,
+ * `retrieveUserQuotaSummary`, `fetchAvailableModels`).
+ * @module pi-antigravity-acp/cloudcode
+ */
+
+import { proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
+import type { CatalogModel } from './catalog.ts'
+import { EFFORTS, type Effort } from './config.ts'
+import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
+import type { CommandRunner } from './preflight.ts'
+import type { QuotaBucket, QuotaGroup } from './quota.ts'
+
+/** Normalized subscription tier of an Antigravity account. */
+export type SubscriptionTier = 'ULTRA' | 'PRO' | 'FREE' | 'ENTERPRISE'
+
+/** Fallback order: Daily first (authoritative live usage), Sandbox second. */
+export const CLOUD_CODE_HOSTS = [
+  'https://daily-cloudcode-pa.googleapis.com',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com',
+] as const
+
+/** Official Hub egress User-Agent matching installed Antigravity 2.29.0 (`cl=1013060670`). */
+export const OFFICIAL_HUB_USER_AGENT = 'antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)'
+
+const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+
+/** Optional OAuth client credentials used when refreshing an expired stored access token. */
+export interface OAuthClientCredentials {
+  id: string
+  secret: string
+}
+
+const TOKEN_REFRESH_SKEW_MS = 5 * 60_000
+const REQUEST_TIMEOUT_MS = 15_000
+const ENDPOINT_UNHEALTHY_TTL_MS = 60_000
+
+/** Stored OAuth credential decoded from keychain or token file. */
+export interface StoredOAuthCredential {
+  accessToken: string
+  refreshToken?: string
+  expiryMs?: number
+  email?: string
+}
+
+/** HTTP response shape for injectable Cloud Code transport. */
+export interface CloudCodeHttpResponse {
+  status: number
+  body: unknown
+}
+
+/** Injectable HTTP POST transport (supports per-account proxy environment). */
+export type CloudCodeTransport = (
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  env?: NodeJS.ProcessEnv,
+) => Promise<CloudCodeHttpResponse>
+
+/** Full per-account inspection result from Cloud Code endpoints. */
+export interface CloudCodeInspection {
+  email?: string
+  projectId?: string
+  subscriptionTier: SubscriptionTier
+  subscriptionName?: string
+  groups: QuotaGroup[]
+  models: CatalogModel[]
+  effortsByModel: Record<string, Effort[]>
+  maxTokensByModel: Record<string, number>
+  disabledModels: string[]
+  argonSharedWithGemini: boolean
+}
+
+function orderedHosts(unhealthyUntil: Map<string, number>, now = Date.now()): string[] {
+  const healthy: string[] = []
+  const degraded: string[] = []
+  for (const host of CLOUD_CODE_HOSTS) {
+    const until = unhealthyUntil.get(host)
+    if (until !== undefined && until > now) degraded.push(host)
+    else {
+      if (until !== undefined) unhealthyUntil.delete(host)
+      healthy.push(host)
+    }
+  }
+  return [...healthy, ...degraded]
+}
+
+function markHostFailure(unhealthyUntil: Map<string, number>, host: string, now = Date.now()): void {
+  unhealthyUntil.set(host, now + ENDPOINT_UNHEALTHY_TTL_MS)
+}
+
+function markHostSuccess(unhealthyUntil: Map<string, number>, host: string): void {
+  unhealthyUntil.delete(host)
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+/**
+ * Decode a stored keychain or oauth-token payload into its OAuth fields.
+ * @param raw - raw string from `security find-generic-password` or token file.
+ * @returns decoded credential, or undefined when malformed or missing tokens.
+ */
+export function parseStoredOAuthCredential(raw: string): StoredOAuthCredential | undefined {
+  const jsonText = decodeStoredCredential(raw)
+  if (jsonText === undefined) return undefined
+  try {
+    const outer = asRecord(JSON.parse(jsonText))
+    if (outer === undefined) return undefined
+    const inner = asRecord(outer.token) ?? outer
+    const accessToken = typeof inner.access_token === 'string' ? inner.access_token.trim() : ''
+    const refreshToken = typeof inner.refresh_token === 'string' && inner.refresh_token.trim().length > 0
+      ? inner.refresh_token.trim()
+      : undefined
+    if (accessToken.length === 0 && refreshToken === undefined) return undefined
+    let expiryMs: number | undefined
+    if (typeof inner.expiry === 'string') {
+      const parsed = Date.parse(inner.expiry)
+      if (Number.isFinite(parsed)) expiryMs = parsed
+    } else if (typeof inner.expires_at === 'number' && Number.isFinite(inner.expires_at)) {
+      expiryMs = inner.expires_at > 1e12 ? inner.expires_at : inner.expires_at * 1000
+    }
+    const email = typeof outer.id_token_email === 'string' && outer.id_token_email.trim().length > 0
+      ? outer.id_token_email.trim()
+      : (typeof outer.email === 'string' && outer.email.trim().length > 0 ? outer.email.trim() : undefined)
+    return {
+      accessToken,
+      ...(refreshToken !== undefined ? { refreshToken } : {}),
+      ...(expiryMs !== undefined ? { expiryMs } : {}),
+      ...(email !== undefined ? { email } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read one account's stored OAuth credential from its isolated keychain or file.
+ * @param layout - account layout.
+ * @param run - command runner.
+ * @param platform - host platform.
+ * @returns the stored credential, or undefined when not signed in.
+ */
+export async function readAccountOAuthCredential(
+  layout: AccountLayout,
+  run: CommandRunner,
+  platform: NodeJS.Platform = process.platform,
+): Promise<StoredOAuthCredential | undefined> {
+  const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
+  return raw === undefined ? undefined : parseStoredOAuthCredential(raw)
+}
+
+/**
+ * Default HTTP POST transport. Uses direct `fetch` when the account declares no
+ * custom proxy, and `curl` with `env` when the account configures its own proxy.
+ * @param run - command runner for proxied curl calls.
+ * @returns transport function.
+ */
+export function createCloudCodeTransport(run: CommandRunner): CloudCodeTransport {
+  return async (url, headers, body, env) => {
+    const proxy = env !== undefined ? proxyUrlFromEnv(env as Record<string, string>) : ''
+    if (proxy.length > 0) {
+      const argv = ['curl', '-sS', '--max-time', '15', '-X', 'POST', url, '-w', '\n__HTTP_STATUS__:%{http_code}']
+      for (const [key, value] of Object.entries(headers)) {
+        argv.push('-H', `${key}: ${value}`)
+      }
+      argv.push('--data-raw', body)
+      const res = await run(argv, REQUEST_TIMEOUT_MS + 2_000, env)
+      if (res.code !== 0) throw new Error(res.stderr.trim() || `curl exit ${String(res.code)}`)
+      const marker = '\n__HTTP_STATUS__:'
+      const idx = res.stdout.lastIndexOf(marker)
+      if (idx < 0) throw new Error('missing HTTP status from curl')
+      const rawBody = res.stdout.slice(0, idx)
+      const status = Number(res.stdout.slice(idx + marker.length).trim())
+      let parsed: unknown = rawBody
+      try { parsed = JSON.parse(rawBody) } catch { /* non-JSON error text */ }
+      return { status, body: parsed }
+    }
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+    const text = await response.text()
+    let parsed: unknown = text
+    try { parsed = JSON.parse(text) } catch { /* non-JSON error text */ }
+    return { status: response.status, body: parsed }
+  }
+}
+
+function resolveOAuthClients(
+  explicit?: readonly OAuthClientCredentials[],
+  env?: NodeJS.ProcessEnv,
+): OAuthClientCredentials[] {
+  if (explicit !== undefined && explicit.length > 0) {
+    return explicit.filter(c => c.id.trim().length > 0 && c.secret.trim().length > 0)
+  }
+  const id = (env?.PI_ANTIGRAVITY_OAUTH_CLIENT_ID ?? process.env.PI_ANTIGRAVITY_OAUTH_CLIENT_ID ?? '').trim()
+  const secret = (env?.PI_ANTIGRAVITY_OAUTH_CLIENT_SECRET ?? process.env.PI_ANTIGRAVITY_OAUTH_CLIENT_SECRET ?? '').trim()
+  return id.length > 0 && secret.length > 0 ? [{ id, secret }] : []
+}
+
+async function refreshAccessToken(
+  refreshToken: string,
+  transport: CloudCodeTransport,
+  env?: NodeJS.ProcessEnv,
+  oauthClients?: readonly OAuthClientCredentials[],
+): Promise<string | undefined> {
+  const clients = resolveOAuthClients(oauthClients, env)
+  for (const client of clients) {
+    const form = new URLSearchParams({
+      client_id: client.id,
+      client_secret: client.secret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    }).toString()
+    try {
+      const res = await transport(
+        OAUTH_TOKEN_URL,
+        { 'content-type': 'application/x-www-form-urlencoded' },
+        form,
+        env,
+      )
+      const body = asRecord(res.body)
+      if (res.status >= 200 && res.status < 300 && typeof body?.access_token === 'string' && body.access_token.length > 0) {
+        return body.access_token
+      }
+    } catch {
+      // Try next candidate OAuth client.
+    }
+  }
+  return undefined
+}
+
+/**
+ * Normalize a raw `loadCodeAssist` tier id or name into a canonical tier.
+ * @param raw - raw tier id or display name.
+ * @returns canonical tier, or `'FREE'` when unrecognized.
+ */
+export function normalizeSubscriptionTier(raw: string | undefined): SubscriptionTier {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower.length === 0) return 'FREE'
+  if (lower.includes('ultra') || lower.includes('helium')) return 'ULTRA'
+  if (lower.includes('free') || lower.includes('starter')) return 'FREE'
+  if (lower.includes('pro') || lower.includes('premium') || lower.includes('advanced')) return 'PRO'
+  if (
+    lower.includes('enterprise')
+    || lower.includes('standard')
+    || lower.includes('business')
+    || lower.startsWith('gcp_')
+    || lower.includes('vertex')
+  ) {
+    return 'ENTERPRISE'
+  }
+  return 'FREE'
+}
+
+/**
+ * Extract project id and authoritative subscription tier from `loadCodeAssist`.
+ * @param body - parsed JSON response from `v1internal:loadCodeAssist`.
+ * @returns project id, normalized tier, and human-readable plan name.
+ */
+export function parseLoadCodeAssist(body: unknown): {
+  projectId?: string
+  subscriptionTier: SubscriptionTier
+  subscriptionName?: string
+} {
+  const data = asRecord(body)
+  if (data === undefined) return { subscriptionTier: 'FREE' }
+  const projectId = typeof data.cloudaicompanionProject === 'string' && data.cloudaicompanionProject.trim().length > 0
+    ? data.cloudaicompanionProject.trim()
+    : undefined
+  const paidTier = asRecord(data.paidTier)
+  const currentTier = asRecord(data.currentTier)
+  const allowedTiers = Array.isArray(data.allowedTiers) ? data.allowedTiers.map(asRecord).filter((t): t is Record<string, unknown> => t !== undefined) : []
+
+  const tierString = (tier: Record<string, unknown> | undefined): string | undefined => {
+    if (tier === undefined) return undefined
+    if (typeof tier.id === 'string' && tier.id.trim().length > 0) return tier.id.trim()
+    if (typeof tier.name === 'string' && tier.name.trim().length > 0) return tier.name.trim()
+    return undefined
+  }
+
+  const rawTier = tierString(paidTier)
+    ?? tierString(currentTier)
+    ?? tierString(allowedTiers.find(t => t.id === 'free-tier' || t.isDefault === true))
+    ?? 'free-tier'
+
+  const subscriptionTier = normalizeSubscriptionTier(rawTier)
+  const paidName = typeof paidTier?.name === 'string' && paidTier.name.trim().length > 0 ? paidTier.name.trim() : undefined
+  const currentName = typeof currentTier?.name === 'string' && currentTier.name.trim().length > 0 ? currentTier.name.trim() : undefined
+  const subscriptionName = paidName
+    ?? (subscriptionTier === 'ULTRA' ? 'Google AI Ultra'
+      : subscriptionTier === 'PRO' ? 'Google AI Pro'
+        : subscriptionTier === 'ENTERPRISE' ? 'Enterprise'
+          : currentName && currentName.toLowerCase() !== 'antigravity' ? currentName : 'Free / Starter')
+
+  return {
+    ...(projectId !== undefined ? { projectId } : {}),
+    subscriptionTier,
+    subscriptionName,
+  }
+}
+
+interface RawSummaryGroup {
+  displayName: string
+  description: string
+  buckets: QuotaBucket[]
+}
+
+interface RawModelEntry {
+  id: string
+  displayName?: string
+  disabled: boolean
+  maxTokens?: number
+  remainingFraction?: number
+  resetTime?: string
+}
+
+function parseQuotaSummaryGroups(body: unknown): RawSummaryGroup[] {
+  const data = asRecord(body)
+  const rawGroups = Array.isArray(data?.groups) ? data.groups : []
+  return rawGroups.map((entry) => {
+    const group = asRecord(entry) ?? {}
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : []
+    const buckets: QuotaBucket[] = []
+    for (const rawBucket of rawBuckets) {
+      const b = asRecord(rawBucket)
+      if (b === undefined) continue
+      const fraction = typeof b.remainingFraction === 'number'
+        ? b.remainingFraction
+        : (typeof b.remaining_fraction === 'number' ? b.remaining_fraction : undefined)
+      if (fraction === undefined && b.disabled !== true) continue
+      buckets.push({
+        id: String(b.bucketId ?? b.id ?? ''),
+        name: String(b.displayName ?? b.name ?? ''),
+        window: String(b.window ?? ''),
+        remainingFraction: fraction ?? 0,
+        resetTime: String(b.resetTime ?? b.reset_time ?? ''),
+        ...(b.disabled === true ? { disabled: true } : {}),
+      })
+    }
+    return {
+      displayName: String(group.displayName ?? group.name ?? ''),
+      description: String(group.description ?? ''),
+      buckets,
+    }
+  })
+}
+
+function isGroupArgon(group: { displayName: string; buckets: readonly QuotaBucket[] }): boolean {
+  if (/argon/i.test(group.displayName)) return true
+  return group.buckets.some(b => /argon/i.test(`${b.id} ${b.name}`))
+}
+
+function isGroupThirdParty(group: { displayName: string; buckets: readonly QuotaBucket[] }): boolean {
+  if (/claude|gpt|3p/i.test(group.displayName)) return true
+  return group.buckets.some(b => /3p|claude|gpt/i.test(b.id))
+}
+
+/**
+ * Determine whether one account is genuinely entitled to Gemini 4 Argon.
+ * @param summaryGroups - parsed summary groups.
+ * @param rawModels - parsed `fetchAvailableModels` entries.
+ * @param tier - normalized subscription tier.
+ * @returns true when Argon is usable on this account.
+ */
+export function checkArgonEligibility(
+  summaryGroups: readonly RawSummaryGroup[],
+  rawModels: readonly RawModelEntry[],
+  tier: SubscriptionTier,
+): boolean {
+  const hasExplicitDisabled = rawModels.some(m => /argon/i.test(m.id) && m.disabled)
+  if (tier === 'ULTRA' || tier === 'ENTERPRISE') {
+    return !hasExplicitDisabled
+  }
+  if (summaryGroups.some(isGroupArgon)) {
+    return !hasExplicitDisabled
+  }
+  if (summaryGroups.length === 0) {
+    return rawModels.some(m => /argon/i.test(m.id) && !m.disabled)
+  }
+  return false
+}
+
+function isCompliantAgentModel(id: string): boolean {
+  const lower = id.trim().toLowerCase()
+  if (
+    lower.length === 0
+    || lower.includes('-disabled')
+    || lower.endsWith('_disabled')
+    || lower.startsWith('chat_')
+    || lower.startsWith('tab_')
+    || lower.includes('internal')
+    || lower.includes('-exp')
+    || lower.endsWith('-agent')
+    || lower.endsWith('-tiered')
+    || lower.includes('-tiered-')
+    || lower.endsWith('-sonar')
+    || lower.endsWith('-image')
+    || lower === 'gemini-3-flash'
+    || lower.startsWith('gemini-2.')
+    || lower.startsWith('gemini-2-')
+    || lower.startsWith('gemini-1.')
+  ) {
+    return false
+  }
+  return true
+}
+
+const EFFORT_VARIANT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max)$/
+
+function stripEffortLabel(displayName: string): string {
+  return displayName.replace(/\s*\((Low|Medium|High|XHigh|Extra|Max)\)\s*$/i, '').trim()
+}
+
+const DEFAULT_FAMILY_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
+  'gemini-4-argon': 'Gemini 4 Argon',
+  'gemini-3.8-flash': 'Gemini 3.8 Flash',
+  'claude-opus-5-5': 'Claude Opus 5.5',
+  'claude-sonnet-5-5': 'Claude Sonnet 5.5',
+  'claude-opus-4-6-thinking': 'Claude Opus 4.6 (Thinking)',
+  'claude-sonnet-4-6': 'Claude Sonnet 4.6 (Thinking)',
+  'gpt-oss-120b-medium': 'GPT-OSS 120B (Medium)',
+}
+
+/**
+ * Derive an account's exact ACP-selectable models, per-model efforts, context
+ * windows, and disabled model ids from `fetchAvailableModels` + `quotaSummary`.
+ */
+export function deriveAccountModels(
+  body: unknown,
+  summaryGroups: readonly RawSummaryGroup[],
+  tier: SubscriptionTier,
+): {
+  models: CatalogModel[]
+  effortsByModel: Record<string, Effort[]>
+  maxTokensByModel: Record<string, number>
+  disabledModels: string[]
+  rawModels: RawModelEntry[]
+  argonEligible: boolean
+} {
+  const data = asRecord(body)
+  const modelsMap = asRecord(data?.models) ?? {}
+  const rawModels: RawModelEntry[] = []
+  const byId = new Map<string, RawModelEntry>()
+  const disabledSet = new Set<string>()
+
+  for (const [rawId, rawInfo] of Object.entries(modelsMap)) {
+    const id = rawId.trim()
+    const info = asRecord(rawInfo) ?? {}
+    const lower = id.toLowerCase()
+    const disabled = info.disabled === true || lower.includes('-disabled') || lower.endsWith('_disabled')
+    const quotaInfo = asRecord(info.quotaInfo)
+    const entry: RawModelEntry = {
+      id,
+      ...(typeof info.displayName === 'string' && info.displayName.trim().length > 0 ? { displayName: info.displayName.trim() } : {}),
+      disabled,
+      ...(typeof info.maxTokens === 'number' && info.maxTokens > 0 ? { maxTokens: info.maxTokens } : {}),
+      ...(typeof quotaInfo?.remainingFraction === 'number' ? { remainingFraction: quotaInfo.remainingFraction } : {}),
+      ...(typeof quotaInfo?.resetTime === 'string' && quotaInfo.resetTime.length > 0 ? { resetTime: quotaInfo.resetTime } : {}),
+    }
+    rawModels.push(entry)
+    byId.set(id, entry)
+    if (disabled) {
+      const baseDisabled = id.replace(/-disabled$|_disabled$/i, '')
+      if (baseDisabled.length > 0) disabledSet.add(baseDisabled)
+    }
+  }
+
+  const argonEligible = checkArgonEligibility(summaryGroups, rawModels, tier)
+  if (!argonEligible && rawModels.some(m => /argon/i.test(m.id))) {
+    disabledSet.add('gemini-4-argon')
+  }
+
+  const orderedRawIds: string[] = []
+  const sorts = Array.isArray(data?.agentModelSorts) ? data.agentModelSorts : []
+  for (const sort of sorts) {
+    const groups = Array.isArray(asRecord(sort)?.groups) ? (asRecord(sort)!.groups as unknown[]) : []
+    for (const group of groups) {
+      const ids = Array.isArray(asRecord(group)?.modelIds) ? (asRecord(group)!.modelIds as unknown[]) : []
+      for (const candidate of ids) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0 && !orderedRawIds.includes(candidate.trim())) {
+          orderedRawIds.push(candidate.trim())
+        }
+      }
+    }
+  }
+  if (orderedRawIds.length === 0) {
+    for (const entry of rawModels) {
+      if (!entry.disabled && isCompliantAgentModel(entry.id)) orderedRawIds.push(entry.id)
+    }
+  }
+
+  const activeRawIds = orderedRawIds.filter((id) => {
+    if (!isCompliantAgentModel(id)) return false
+    const info = byId.get(id)
+    if (info?.disabled === true) return false
+    if (/argon/i.test(id) && !argonEligible) return false
+    return true
+  })
+
+  const stemEfforts = new Map<string, Effort[]>()
+  for (const id of activeRawIds) {
+    const match = EFFORT_VARIANT_SUFFIX.exec(id)
+    if (match === null) continue
+    const stem = match[1] as string
+    const effort = match[2] as Effort
+    const list = stemEfforts.get(stem) ?? []
+    if (!list.includes(effort)) list.push(effort)
+    stemEfforts.set(stem, list)
+  }
+
+  const models: CatalogModel[] = []
+  const effortsByModel: Record<string, Effort[]> = {}
+  const maxTokensByModel: Record<string, number> = {}
+  const seenFamilies = new Set<string>()
+
+  for (const rawId of activeRawIds) {
+    const match = EFFORT_VARIANT_SUFFIX.exec(rawId)
+    const stem = match?.[1]
+    const variants = stem !== undefined ? stemEfforts.get(stem) : undefined
+    const collapsible = stem !== undefined && variants !== undefined && (variants.length >= 2 || byId.has(stem))
+    const familyId = collapsible ? stem : rawId
+    const info = byId.get(rawId) ?? byId.get(familyId)
+    if (info?.maxTokens !== undefined) {
+      maxTokensByModel[familyId] = Math.max(maxTokensByModel[familyId] ?? 0, info.maxTokens)
+    }
+    if (seenFamilies.has(familyId)) continue
+    seenFamilies.add(familyId)
+
+    if (collapsible && variants !== undefined) {
+      effortsByModel[familyId] = EFFORTS.filter(e => variants.includes(e))
+      const baseName = info?.displayName !== undefined ? stripEffortLabel(info.displayName) : undefined
+      models.push({
+        id: familyId,
+        name: DEFAULT_FAMILY_DISPLAY_NAMES[familyId] ?? (baseName && baseName.length > 0 ? baseName : familyId),
+      })
+    } else {
+      effortsByModel[familyId] = []
+      models.push({
+        id: familyId,
+        name: info?.displayName ?? DEFAULT_FAMILY_DISPLAY_NAMES[familyId] ?? familyId,
+      })
+    }
+  }
+
+  const hasNewerGemini4 = models.some(m => /hydrogen|neon/i.test(m.id))
+  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini4)) {
+    models.unshift({ id: 'gemini-4-argon', name: 'Gemini 4 Argon' })
+    effortsByModel['gemini-4-argon'] = ['low', 'medium', 'high']
+    maxTokensByModel['gemini-4-argon'] = 1_048_576
+  }
+
+  return {
+    models,
+    effortsByModel,
+    maxTokensByModel,
+    disabledModels: [...disabledSet],
+    rawModels,
+    argonEligible,
+  }
+}
+
+function summarizeClaudeGptLabel(models: readonly CatalogModel[]): string {
+  const versions = new Set<string>()
+  let hasClaude = false
+  let hasGpt = false
+  for (const model of models) {
+    const lower = model.id.toLowerCase()
+    if (lower.startsWith('claude')) {
+      hasClaude = true
+      const m = /claude-[a-z]+-(\d+)[.-](\d+)/i.exec(lower) ?? /claude-(\d+)[.-](\d+)/i.exec(lower)
+      if (m !== null) versions.add(`${m[1]}.${m[2]}`)
+    } else if (lower.startsWith('gpt')) {
+      hasGpt = true
+    }
+  }
+  const sorted = [...versions].sort((a, b) => Number.parseFloat(b) - Number.parseFloat(a))
+  const claudePart = sorted.length > 0 ? `Claude ${sorted.join('/')}` : (hasClaude ? 'Claude' : '')
+  if (claudePart && hasGpt) return `${claudePart} / GPT`
+  if (claudePart) return claudePart
+  return hasGpt ? 'GPT-OSS' : 'Claude / GPT'
+}
+
+function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boolean): string {
+  const hasHydrogen = models.some(m => m.id.toLowerCase().startsWith('gemini-4-hydrogen'))
+  const hasNeon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-neon'))
+  const hasCarbon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-carbon'))
+  const hasArgon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-argon'))
+  const hasFlash38 = models.some(m => m.id.toLowerCase().startsWith('gemini-3.8'))
+  const g4: string[] = []
+  if (hasHydrogen) g4.push('Hydrogen')
+  if (hasNeon) g4.push('Neon')
+  if (hasCarbon) g4.push('Carbon')
+  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon))) g4.push('Argon')
+  if (g4.length > 0) {
+    return hasFlash38 ? `Gemini 4 ${g4.join(' / ')} / 3.8` : `Gemini 4 ${g4.join(' / ')}`
+  }
+  if (hasFlash38) return 'Gemini 3.8 Flash'
+  return 'Gemini'
+}
+
+function applyWeeklyExhaustionConstraint(buckets: readonly QuotaBucket[], isFreeTier: boolean): QuotaBucket[] {
+  const filtered = isFreeTier
+    ? buckets.filter(b => !/5h|hour/i.test(`${b.window} ${b.id}`))
+    : [...buckets]
+  const weeklyExhausted = filtered.some(b => /week|7d/i.test(`${b.window} ${b.id}`) && b.remainingFraction <= 0.005 && !b.disabled)
+  if (!weeklyExhausted) return filtered
+  return filtered.map((b) => {
+    if (/5h|hour/i.test(`${b.window} ${b.id}`)) {
+      return { ...b, disabled: true }
+    }
+    return b
+  })
+}
+
+/**
+ * Normalize upstream quota groups with full subscription-tier and per-account
+ * model awareness.
+ */
+export function normalizeCloudCodeQuotaGroups(
+  summaryGroups: readonly RawSummaryGroup[],
+  accountModels: readonly CatalogModel[],
+  rawModels: readonly RawModelEntry[],
+  tier: SubscriptionTier,
+  argonEligible: boolean,
+): { groups: QuotaGroup[]; argonSharedWithGemini: boolean } {
+  const isFreeTier = tier === 'FREE'
+  const hasClaudeOrGpt = accountModels.some((m) => {
+    const lower = m.id.toLowerCase()
+    return lower.startsWith('claude') || lower.startsWith('gpt')
+  })
+
+  const dedicatedArgonGroups = summaryGroups.filter(isGroupArgon)
+  const hasDedicatedArgon = dedicatedArgonGroups.length > 0
+  const argonSharedWithGemini = argonEligible && !hasDedicatedArgon && (tier === 'ULTRA' || tier === 'ENTERPRISE')
+
+  const out: QuotaGroup[] = []
+
+  if (summaryGroups.length > 0) {
+    const geminiSource = summaryGroups.filter(g => !isGroupArgon(g) && !isGroupThirdParty(g))
+    const geminiBuckets = applyWeeklyExhaustionConstraint(
+      geminiSource.flatMap(g => g.buckets),
+      isFreeTier,
+    )
+    if (geminiBuckets.length > 0) {
+      out.push({
+        kind: 'gemini',
+        name: summarizeGeminiLabel(accountModels, argonSharedWithGemini),
+        description: geminiSource[0]?.description ?? '',
+        buckets: geminiBuckets,
+      })
+    }
+
+    if (argonEligible && hasDedicatedArgon) {
+      const argonBuckets = dedicatedArgonGroups.flatMap(g => g.buckets)
+      if (argonBuckets.length > 0) {
+        out.push({
+          kind: 'argon',
+          name: 'Gemini 4 Argon',
+          description: dedicatedArgonGroups[0]?.description || 'Independent weekly limit',
+          buckets: argonBuckets,
+        })
+      }
+    }
+
+    if (hasClaudeOrGpt || accountModels.length === 0) {
+      const thirdPartySource = summaryGroups.filter(g => !isGroupArgon(g) && isGroupThirdParty(g))
+      const thirdPartyBuckets = applyWeeklyExhaustionConstraint(
+        thirdPartySource.flatMap(g => g.buckets),
+        isFreeTier,
+      )
+      if (thirdPartyBuckets.length > 0) {
+        out.push({
+          kind: 'claude',
+          name: accountModels.length > 0 ? summarizeClaudeGptLabel(accountModels) : 'Claude / GPT',
+          description: thirdPartySource[0]?.description ?? '',
+          buckets: thirdPartyBuckets,
+        })
+      }
+    }
+
+    return { groups: out, argonSharedWithGemini }
+  }
+
+  const now = Date.now()
+  const buildFallbackBuckets = (predicate: (id: string) => boolean, forceWeeklyOnly: boolean): QuotaBucket[] => {
+    const matched = rawModels.filter(m => !m.disabled && predicate(m.id.toLowerCase()) && m.remainingFraction !== undefined)
+    if (matched.length === 0) return []
+    const fiveHour = matched.filter((m) => {
+      if (!m.resetTime || forceWeeklyOnly) return false
+      const diff = Date.parse(m.resetTime) - now
+      return diff > 0 && diff <= 6 * 3600_000
+    })
+    const weekly = matched.filter((m) => {
+      if (!m.resetTime) return forceWeeklyOnly
+      const diff = Date.parse(m.resetTime) - now
+      return forceWeeklyOnly || diff > 6 * 3600_000
+    })
+    const buckets: QuotaBucket[] = []
+    if (weekly.length > 0) {
+      const minW = weekly.reduce((a, b) => (b.remainingFraction! < a.remainingFraction! ? b : a))
+      buckets.push({
+        id: 'fallback-weekly',
+        name: 'Weekly Limit Remaining',
+        window: 'weekly',
+        remainingFraction: minW.remainingFraction!,
+        resetTime: minW.resetTime ?? '',
+      })
+    }
+    if (!isFreeTier && !forceWeeklyOnly && fiveHour.length > 0) {
+      const minH = fiveHour.reduce((a, b) => (b.remainingFraction! < a.remainingFraction! ? b : a))
+      buckets.push({
+        id: 'fallback-5h',
+        name: 'Five Hour Limit Remaining',
+        window: '5h',
+        remainingFraction: minH.remainingFraction!,
+        resetTime: minH.resetTime ?? '',
+      })
+    }
+    return applyWeeklyExhaustionConstraint(buckets, isFreeTier)
+  }
+
+  const gemBuckets = buildFallbackBuckets(id => id.startsWith('gemini') && !id.includes('argon'), false)
+  if (gemBuckets.length > 0) {
+    out.push({
+      kind: 'gemini',
+      name: summarizeGeminiLabel(accountModels, argonSharedWithGemini),
+      description: '',
+      buckets: gemBuckets,
+    })
+  }
+  if (argonEligible && !argonSharedWithGemini) {
+    const argBuckets = buildFallbackBuckets(id => id.includes('argon'), true)
+    if (argBuckets.length > 0) {
+      out.push({
+        kind: 'argon',
+        name: 'Gemini 4 Argon',
+        description: 'Independent weekly limit',
+        buckets: argBuckets,
+      })
+    }
+  }
+  if (hasClaudeOrGpt) {
+    const claudeBuckets = buildFallbackBuckets(id => id.startsWith('claude') || id.startsWith('gpt'), false)
+    if (claudeBuckets.length > 0) {
+      out.push({
+        kind: 'claude',
+        name: summarizeClaudeGptLabel(accountModels),
+        description: '',
+        buckets: claudeBuckets,
+      })
+    }
+  }
+
+  return { groups: out, argonSharedWithGemini }
+}
+
+async function postWithFallback(
+  path: string,
+  accessToken: string,
+  payload: Record<string, unknown>,
+  transport: CloudCodeTransport,
+  unhealthyUntil: Map<string, number>,
+  env?: NodeJS.ProcessEnv,
+): Promise<CloudCodeHttpResponse> {
+  const headers = {
+    authorization: `Bearer ${accessToken}`,
+    'content-type': 'application/json',
+    'user-agent': OFFICIAL_HUB_USER_AGENT,
+  }
+  const body = JSON.stringify(payload)
+  const hosts = orderedHosts(unhealthyUntil)
+  let lastResponse: CloudCodeHttpResponse = { status: 0, body: undefined }
+  for (const [index, host] of hosts.entries()) {
+    try {
+      const res = await transport(`${host}${path}`, headers, body, env)
+      if (res.status >= 200 && res.status < 300) {
+        markHostSuccess(unhealthyUntil, host)
+        return res
+      }
+      if (res.status === 401 || res.status === 403) {
+        return res
+      }
+      markHostFailure(unhealthyUntil, host)
+      lastResponse = res
+      if (index + 1 < hosts.length) continue
+    } catch (error) {
+      markHostFailure(unhealthyUntil, host)
+      lastResponse = { status: 0, body: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  return lastResponse
+}
+
+/**
+ * Raised when Cloud Code PA answers 403 `VALIDATION_REQUIRED`: Google wants the
+ * account owner to confirm the account in a browser before it serves again.
+ */
+export class VerificationRequiredError extends Error {
+  readonly code = 'VALIDATION_REQUIRED'
+  readonly verificationUrl?: string
+
+  constructor(message: string, verificationUrl?: string) {
+    super(message)
+    this.name = 'VerificationRequiredError'
+    if (verificationUrl !== undefined) this.verificationUrl = verificationUrl
+  }
+}
+
+function isAllowedVerificationUrl(value: unknown, options?: { excludeSupport?: boolean }): value is string {
+  if (typeof value !== 'string') return false
+  try {
+    const parsed = new URL(value)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    if (options?.excludeSupport === true && host === 'support.google.com') return false
+    return host === 'google.com' || host.endsWith('.google.com')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Read a Cloud Code 403 body for Google's account-verification demand.
+ * @param body - parsed JSON body or raw text.
+ * @returns the message and link, or undefined when the body is not a verification demand.
+ */
+export function parseVerificationRequired(body: unknown): { message: string, verificationUrl?: string } | undefined {
+  let data: unknown = body
+  if (typeof body === 'string') {
+    try {
+      data = JSON.parse(body)
+    } catch {
+      if (!/VALIDATION_REQUIRED|verify your account/i.test(body)) return undefined
+      const link = /https:\/\/[^\s"'<>\\]+/.exec(body)
+      const url = link && isAllowedVerificationUrl(link[0], { excludeSupport: true }) ? link[0] : undefined
+      return { message: 'Verify your account to continue.', ...(url !== undefined ? { verificationUrl: url } : {}) }
+    }
+  }
+  const record = asRecord(data)
+  const error = asRecord(record?.error) ?? record
+  const rawDetails = Array.isArray(error?.details) ? error.details : []
+  const details = rawDetails.map(asRecord).filter((d): d is Record<string, unknown> => d !== undefined)
+  const info = details.find(d => d.reason === 'VALIDATION_REQUIRED')
+  const helpUrl = details
+    .flatMap(d => (Array.isArray(d.links) ? d.links : []))
+    .map(l => asRecord(l)?.url)
+    .find((u): u is string => isAllowedVerificationUrl(u, { excludeSupport: true }))
+  if (info === undefined && !/verify your account/i.test(String(error?.message ?? ''))) return undefined
+  const metadata = asRecord(info?.metadata)
+  const validationUrl = metadata?.validation_url
+  const url = isAllowedVerificationUrl(validationUrl) ? validationUrl : helpUrl
+  const message = String(metadata?.validation_error_message ?? error?.message ?? 'Verify your account to continue.')
+  return { message, ...(url !== undefined ? { verificationUrl: url } : {}) }
+}
+
+/**
+ * Inspect one Antigravity account directly against Cloud Code PA (`loadCodeAssist`,
+ * `retrieveUserQuotaSummary`, `fetchAvailableModels`).
+ */
+export async function inspectCloudCodeAccount(options: {
+  layout: AccountLayout
+  env?: NodeJS.ProcessEnv
+  runCommand: CommandRunner
+  transport?: CloudCodeTransport
+  platform?: NodeJS.Platform
+  oauthClients?: readonly OAuthClientCredentials[]
+  unhealthyHosts?: Map<string, number>
+}): Promise<CloudCodeInspection | undefined> {
+  const cred = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
+  if (cred === undefined) return undefined
+
+  const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
+  const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  let accessToken = cred.accessToken
+  const needsRefresh = accessToken.length === 0
+    || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
+  if (needsRefresh && cred.refreshToken !== undefined) {
+    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env, options.oauthClients)
+    if (refreshed !== undefined) accessToken = refreshed
+  }
+  if (accessToken.length === 0) return undefined
+
+  let loadRes = await postWithFallback(
+    '/v1internal:loadCodeAssist',
+    accessToken,
+    { metadata: { ideType: 'ANTIGRAVITY' } },
+    transport,
+    unhealthyHosts,
+    options.env,
+  )
+  if (loadRes.status === 401 && cred.refreshToken !== undefined) {
+    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env, options.oauthClients)
+    if (refreshed !== undefined) {
+      accessToken = refreshed
+      loadRes = await postWithFallback(
+        '/v1internal:loadCodeAssist',
+        accessToken,
+        { metadata: { ideType: 'ANTIGRAVITY' } },
+        transport,
+        unhealthyHosts,
+        options.env,
+      )
+    }
+  }
+  if (loadRes.status === 401) {
+    throw new Error('Antigravity OAuth token expired or revoked (HTTP 401)')
+  }
+
+  const tierInfo = loadRes.status >= 200 && loadRes.status < 300
+    ? parseLoadCodeAssist(loadRes.body)
+    : { subscriptionTier: 'FREE' as SubscriptionTier }
+
+  const projectPayload: Record<string, unknown> = tierInfo.projectId !== undefined
+    ? { project: tierInfo.projectId }
+    : {}
+
+  const [summaryRes, modelsRes] = await Promise.all([
+    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env),
+    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env),
+  ])
+
+  let firstVerification: { message: string, verificationUrl?: string } | undefined
+  for (const res of [summaryRes, loadRes, modelsRes]) {
+    if (res.status !== 403) continue
+    const verification = parseVerificationRequired(res.body)
+    if (verification === undefined) continue
+    if (verification.verificationUrl !== undefined) {
+      throw new VerificationRequiredError(verification.message, verification.verificationUrl)
+    }
+    firstVerification ??= verification
+  }
+  if (firstVerification !== undefined) {
+    throw new VerificationRequiredError(firstVerification.message, firstVerification.verificationUrl)
+  }
+
+  if (modelsRes.status === 403) {
+    throw new Error(`Account forbidden (HTTP 403): ${typeof modelsRes.body === 'string' ? modelsRes.body : JSON.stringify(modelsRes.body)}`)
+  }
+  if ((summaryRes.status < 200 || summaryRes.status >= 300) && (modelsRes.status < 200 || modelsRes.status >= 300)) {
+    throw new Error(`Cloud Code quota endpoints failed (summary HTTP ${String(summaryRes.status)}, models HTTP ${String(modelsRes.status)})`)
+  }
+
+  const summaryGroups = summaryRes.status >= 200 && summaryRes.status < 300
+    ? parseQuotaSummaryGroups(summaryRes.body)
+    : []
+
+  const derived = modelsRes.status >= 200 && modelsRes.status < 300
+    ? deriveAccountModels(modelsRes.body, summaryGroups, tierInfo.subscriptionTier)
+    : {
+      models: [] as CatalogModel[],
+      effortsByModel: {} as Record<string, Effort[]>,
+      maxTokensByModel: {} as Record<string, number>,
+      disabledModels: [] as string[],
+      rawModels: [] as RawModelEntry[],
+      argonEligible: checkArgonEligibility(summaryGroups, [], tierInfo.subscriptionTier),
+    }
+
+  const normalized = normalizeCloudCodeQuotaGroups(
+    summaryGroups,
+    derived.models,
+    derived.rawModels,
+    tierInfo.subscriptionTier,
+    derived.argonEligible,
+  )
+
+  return {
+    ...(cred.email !== undefined ? { email: cred.email } : {}),
+    ...(tierInfo.projectId !== undefined ? { projectId: tierInfo.projectId } : {}),
+    subscriptionTier: tierInfo.subscriptionTier,
+    ...(tierInfo.subscriptionName !== undefined ? { subscriptionName: tierInfo.subscriptionName } : {}),
+    groups: normalized.groups,
+    models: derived.models,
+    effortsByModel: derived.effortsByModel,
+    maxTokensByModel: derived.maxTokensByModel,
+    disabledModels: derived.disabledModels,
+    argonSharedWithGemini: normalized.argonSharedWithGemini,
+  }
+}
