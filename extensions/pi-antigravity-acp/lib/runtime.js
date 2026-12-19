@@ -766,7 +766,7 @@ export class AntigravityRuntime                         {
       version,
       home: pluginHome(config.home),
       workspace: pluginHome(config.home),
-      logFile: join(pluginHome(config.home), 'acp.log'),
+      logFile: join(pluginHome(config.home), `acp-${process.pid}.log`),
       unlock,
     }
   }
@@ -1028,6 +1028,22 @@ export class AntigravityRuntime                         {
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error)
       throw error
+    }
+  }
+
+  /** Persist or cancel and close only the ACP conversations owned by one host session. */
+  async releaseHostSession(hostSessionId) {
+    if (hostSessionId === undefined || hostSessionId.length === 0) return
+    for (const conv of [...this.conversations.values()]) {
+      if (conv.hostSessionId !== hostSessionId) continue
+      const wasIdle = conv.turn === undefined
+      if (wasIdle) {
+        this.persistConversation(conv)
+      } else {
+        this.dropTurn(conv, 'The harness session was closed.')
+      }
+      this.conversations.delete(conv.key)
+      await this.resetSession(conv, wasIdle && !conv.dirty)
     }
   }
 

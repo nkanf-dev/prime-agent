@@ -32,6 +32,31 @@ This directory is a local compatibility fork of `pi-antigravity-acp` 0.6.0 from
      the config also explicitly sets `contextWindow: 512000`.
    - `autoPatch: false`; no binary patch and no context unlock are performed.
 
+5. **Process-level shared `AntigravityRuntime` singleton** (`src/index.ts` / `lib/index.js`,
+   `src/pi-bridge.ts` / `lib/pi-bridge.js`, `src/runtime.ts` / `lib/runtime.js`)
+   - In Prime Agent 0.9.8, spawned RLM subagents run inside the same Node worker process
+     and share `_modelRegistry`. Previously each extension load created a separate
+     `AntigravityRuntime` and overwrote `registerProvider('antigravity', ...)`, routing
+     in-flight tool results to the wrong runtime and leaving orphaned ACP workers looping
+     on `pi_await_result`.
+   - `index` now shares one runtime per `(configPath, home, provider)` via
+     `globalThis[Symbol.for('pi-antigravity-acp.sharedRuntimes')]`, fans out
+     `onModelsChanged` / `isSubagentSession`, restricts `fallbackSessionId` / `fallbackCwd`
+     to single-bridge state, and only calls `runtime.dispose()` when the last bridge exits.
+   - Child `session_shutdown` calls `runtime.releaseHostSession(sessionId)` to persist or
+     cancel/close only that child's conversations without disturbing parent or sibling turns.
+
+6. **Merge-on-write `session-index.json`** (`src/session-store.ts` / `lib/session-store.js`)
+   - `get()` reloads when file `size:mtimeMs` changes.
+   - `save()` / `forget()` take a short best-effort lockfile, re-read disk entries, mutate
+     only the target key (avoiding overwrites and resurrection of forgotten entries), and
+     write atomically with a random tmp file plus brief Windows rename retries.
+
+7. **Per-process `acp-<pid>.log`** (`src/accounts.ts` / `lib/accounts.js`,
+   `src/runtime.ts` / `lib/runtime.js`)
+   - Changed `--log-file` from `acp.log` to `acp-${process.pid}.log` so concurrent Prime
+     Agent processes do not interleave or truncate each other's front logs.
+
 ## Intended live configuration
 
 See `~/.prime/agent/antigravity-acp.json`:

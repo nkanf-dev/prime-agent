@@ -864,8 +864,8 @@ export function registerAntigravityExtension(
 
   const streamSimple = createPiStreamSimple({
     runtime,
-    getSessionId: () => activeSessionId,
-    getCwd: () => activeCwd,
+    getSessionId: () => (options.getFallbackSessionId ? options.getFallbackSessionId() : activeSessionId),
+    getCwd: () => (options.getFallbackCwd ? options.getFallbackCwd() : activeCwd),
   })
 
   const buildProviderConfig = ()                 => ({
@@ -1530,6 +1530,7 @@ export function registerAntigravityExtension(
   pi.on('session_start', (_event, ctx) => {
     activeSessionId = ctx.sessionManager.getSessionId()
     activeCwd = ctx.cwd
+    options.onSessionChange?.({ sessionId: activeSessionId, cwd: activeCwd })
     noteSubagent(ctx)
     syncFooterStatus(ctx)
     if (ctx.model?.provider === providerId && configState.config.warmup) {
@@ -1540,6 +1541,7 @@ export function registerAntigravityExtension(
   pi.on('session_tree', (_event, ctx) => {
     activeSessionId = ctx.sessionManager.getSessionId()
     activeCwd = ctx.cwd
+    options.onSessionChange?.({ sessionId: activeSessionId, cwd: activeCwd })
     noteSubagent(ctx)
     syncFooterStatus(ctx)
   })
@@ -1547,12 +1549,18 @@ export function registerAntigravityExtension(
   pi.on('model_select', (_event, ctx) => {
     activeSessionId = ctx.sessionManager.getSessionId()
     activeCwd = ctx.cwd
+    options.onSessionChange?.({ sessionId: activeSessionId, cwd: activeCwd })
     syncFooterStatus(ctx)
   })
 
   pi.on('session_shutdown', async () => {
+    if (disposed) return
     disposed = true
-    await runtime.dispose()
+    if (options.onShutdown) {
+      await options.onShutdown({ sessionId: activeSessionId })
+    } else {
+      await runtime.dispose()
+    }
   })
 
   return {
